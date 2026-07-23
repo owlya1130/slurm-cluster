@@ -15,7 +15,10 @@
 		"vscode": {
 			"extensions": [
 				"anthropic.claude-code"
-			]
+			],
+		"settings": {
+			"claudeCode.useTerminal": true
+		}
 		}
 	}
 	// Features to add to the dev container. More info: https://containers.dev/features.

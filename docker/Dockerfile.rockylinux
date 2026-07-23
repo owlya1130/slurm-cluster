@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile:1
 #
-# Multi-role Slurm image (controller / login / compute / slurmrestd).
-# Slurm is compiled from source into RPMs (rpmbuild -ta), then installed,
-# so every role shares one image and one exact Slurm version.
+# Multi-role Slurm image (controller / login / compute / slurmrestd) --
+# Rocky Linux 9 variant. Slurm is compiled from source into RPMs
+# (rpmbuild -ta), then installed, so every role shares one image and one
+# exact Slurm version. Must produce the same final-stage filesystem
+# contract (binary paths, dirs, users) as docker/Dockerfile.ubuntu so
+# scripts/entrypoint.sh and config/ work unmodified across both.
 
 FROM rockylinux:9 AS builder
 

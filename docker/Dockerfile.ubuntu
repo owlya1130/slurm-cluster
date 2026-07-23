@@ -1,0 +1,108 @@
+# syntax=docker/dockerfile:1
+#
+# Multi-role Slurm image (controller / login / compute / slurmrestd) --
+# Ubuntu 24.04 variant. Built with plain autotools (./configure && make
+# install), NOT dpkg-buildpackage: Slurm's bundled debian/ packaging
+# directory only exists starting in the 23.11 release, so it isn't
+# available for the 23.02.6 tarball this image also needs to build --
+# autotools works identically for both versions. --prefix=/usr is required
+# so binaries land at /usr/sbin/{slurmctld,slurmd,slurmdbd,slurmrestd},
+# matching the paths scripts/entrypoint.sh hardcodes (autotools' default
+# prefix, /usr/local, would silently break every exec line there).
+#
+# Must produce the same final-stage filesystem contract (binary paths,
+# dirs, users) as docker/Dockerfile.rockylinux so scripts/entrypoint.sh
+# and config/ work unmodified across both.
+
+FROM ubuntu:24.04 AS builder
+
+ARG SLURM_VERSION=24.05.4
+ENV SLURM_VERSION=${SLURM_VERSION}
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential wget bzip2 ca-certificates pkg-config \
+        autoconf automake libtool \
+        perl libperl-dev \
+        python3 python3-dev \
+        munge libmunge-dev \
+        libmariadb-dev libmariadb-dev-compat \
+        openssl libssl-dev \
+        libpam0g-dev libnuma-dev libhwloc-dev \
+        libreadline-dev libncurses-dev liblz4-dev zlib1g-dev \
+        libjson-c-dev libhttp-parser-dev libjwt-dev libyaml-dev \
+        libdbus-1-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+RUN wget -q https://download.schedmd.com/slurm/slurm-${SLURM_VERSION}.tar.bz2 && \
+    tar xjf slurm-${SLURM_VERSION}.tar.bz2
+
+WORKDIR /build/slurm-${SLURM_VERSION}
+RUN ./configure --prefix=/usr --sysconfdir=/etc/slurm \
+        --with-mysql_config=/usr/bin && \
+    make -j"$(nproc)" && \
+    make install DESTDIR=/slurm-install
+
+
+FROM ubuntu:24.04 AS final
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Runtime image installs the same -dev packages as the builder (not just
+# their runtime .so counterparts): Ubuntu 24.04's 64-bit time_t ABI
+# transition renamed several runtime libs (e.g. libreadline8 ->
+# libreadline8t64), making hand-picked exact runtime package names a real
+# risk of being wrong. The -dev metapackages pull in the correct runtime
+# libs transitively via apt dependencies, trading final-image slimness for
+# not having to guess sonames -- acceptable for a dev/test cluster.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        munge libmunge-dev \
+        libmariadb-dev libmariadb-dev-compat \
+        openssl libssl-dev \
+        libpam0g-dev libnuma-dev libhwloc-dev \
+        libreadline-dev libncurses-dev liblz4-dev zlib1g-dev \
+        libjson-c-dev libhttp-parser-dev libjwt-dev libyaml-dev \
+        libdbus-1-dev \
+        perl python3 \
+        openssh-server openssh-client \
+        hostname iproute2 procps which vim-tiny passwd curl \
+        mariadb-client \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /slurm-install /
+
+# Consistent slurm system user (not created automatically by a from-source
+# install the way RPM scriptlets do it) and one demo login-node user shared
+# by every container so job steps can run as a real, resolvable UID.
+# Note: /bin/sh is dash here, not bash -- "&>/dev/null" is a bashism dash
+# doesn't support (it backgrounds `id` instead of redirecting it), which
+# silently skips the useradd below. Use POSIX redirection instead.
+RUN (id slurm >/dev/null 2>&1) || useradd -r -m -d /var/lib/slurm -s /sbin/nologin slurm && \
+    useradd -u 2000 -m -s /bin/bash testuser && \
+    echo 'testuser:testuser' | chpasswd && \
+    ssh-keygen -A
+
+RUN mkdir -p /etc/slurm /var/spool/slurmctld /var/spool/slurmd /var/spool/slurmdbd \
+        /var/log/slurm /run/munge /var/lib/munge /var/log/munge && \
+    chown slurm:slurm /var/spool/slurmctld /var/spool/slurmdbd /var/log/slurm && \
+    chown munge:munge /run/munge /var/lib/munge /var/log/munge
+
+COPY scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+# Config and secrets are baked into the image (rather than bind-mounted at
+# runtime) so the compose file works under Docker setups where the daemon's
+# host filesystem doesn't include this repo's checkout path (e.g. Docker
+# Desktop file-sharing, remote/devcontainer docker contexts). Dev/test only:
+# secrets/ is gitignored, so a real deployment must not build on top of it.
+RUN mkdir -p /secrets
+COPY config/slurm.conf /etc/slurm/slurm.conf
+COPY config/cgroup.conf /etc/slurm/cgroup.conf
+COPY config/slurmdbd.conf.template /secrets/slurmdbd.conf.template
+COPY secrets/munge.key /secrets/munge.key
+COPY secrets/jwt_hs256.key /secrets/jwt_hs256.key
+
+EXPOSE 6817 6818 6819 6820 22
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

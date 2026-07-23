@@ -19,10 +19,10 @@ services:
   slurmdbd:
     build:
       context: .
-      dockerfile: docker/Dockerfile
+      dockerfile: docker/Dockerfile.${BASE_OS_FAMILY}
       args:
         SLURM_VERSION: ${SLURM_VERSION}
-    image: slurm-cluster:${SLURM_VERSION}
+    image: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
     hostname: slurmdbd
     command: ["slurmdbd"]
     environment:
@@ -37,7 +37,7 @@ services:
     networks: [slurm-net]
 
   controller:
-    image: slurm-cluster:${SLURM_VERSION}
+    image: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
     hostname: controller
     command: ["slurmctld"]
     volumes:
@@ -47,7 +47,7 @@ services:
     networks: [slurm-net]
 
   c1:
-    image: slurm-cluster:${SLURM_VERSION}
+    image: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
     hostname: c1
     command: ["slurmd"]
     volumes:
@@ -57,7 +57,7 @@ services:
     networks: [slurm-net]
 
   c2:
-    image: slurm-cluster:${SLURM_VERSION}
+    image: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
     hostname: c2
     command: ["slurmd"]
     volumes:
@@ -67,7 +67,7 @@ services:
     networks: [slurm-net]
 
   login:
-    image: slurm-cluster:${SLURM_VERSION}
+    image: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
     hostname: login
     command: ["login"]
     ports:
@@ -78,7 +78,7 @@ services:
     networks: [slurm-net]
 
   slurmrestd:
-    image: slurm-cluster:${SLURM_VERSION}
+    image: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
     hostname: slurmrestd
     command: ["slurmrestd"]
     environment:

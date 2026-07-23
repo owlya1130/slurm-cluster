@@ -4,15 +4,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A 7-container Docker Compose cluster that builds Slurm 24.05.4 from source (via `rpmbuild -ta`) into one shared image, then runs each Slurm role as a separate container from that image: `mysql`, `slurmdbd`, `controller` (slurmctld), `c1`/`c2` (slurmd compute nodes), `login` (sshd, `testuser`/`testuser`), and `slurmrestd` (JWT-authenticated REST API, `v0.0.40`). It exists to support developing against the Slurm REST API — this is a dev/test cluster, not a production configuration.
+A 7-container Docker Compose cluster that builds Slurm from source into one shared image, then runs each Slurm role as a separate container from that image: `mysql`, `slurmdbd`, `controller` (slurmctld), `c1`/`c2` (slurmd compute nodes), `login` (sshd, `testuser`/`testuser`), and `slurmrestd` (JWT-authenticated REST API). It exists to support developing against the Slurm REST API — this is a dev/test cluster, not a production configuration.
+
+Supports a 2x2 build matrix — Slurm `24.05.4` or `23.02.6` (production's actual version) on `rockylinux9` or `ubuntu24.04` — selected via `.env`'s `SLURM_VERSION`/`BASE_OS_FAMILY`. REST API version follows the Slurm version: `v0.0.40` for 24.05.4, `v0.0.39` for 23.02.6.
 
 ## Commands
 
 ```bash
+# Pick a combo: copy the matching example env file over .env
+# (.env.rockylinux-24.05.4 / .env.rockylinux-23.02.6 / .env.ubuntu-24.05.4 / .env.ubuntu-23.02.6)
+cp .env.rockylinux-24.05.4 .env
+
 # One-time setup: generate munge.key + jwt_hs256.key into secrets/ (gitignored)
 ./generate-secrets.sh
 
-# Build the shared image (compiles Slurm from source; ~3-5 min first time)
+# Build the image for the selected combo (compiles Slurm from source; ~1-3 min, Ubuntu a bit longer)
 docker compose build
 
 # Start all 7 containers
@@ -22,12 +28,27 @@ docker compose up -d
 docker compose ps -a
 docker compose exec controller sinfo   # expect: debug* partition, 2 idle nodes c[1-2]
 
-# Full reset (wipes job history, slurmctld state, mysql data)
+# Full reset (wipes job history, slurmctld state, mysql data) -- always do this when switching combos
 docker compose down -v
 docker compose up -d
 ```
 
-**After editing anything in `config/` or rotating `secrets/*.key`, you must `docker compose build` again — `docker compose restart` is not enough.** See "Config is baked into the image" below.
+**After editing anything in `config/` or rotating `secrets/*.key`, you must `docker compose build` again — `docker compose restart` is not enough.** See "Config is baked into the image" below. The image tag encodes both dimensions (`slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}`), so switching `.env` between combos never collides a stale cached image — but always run `docker compose down -v` first, since a different Slurm version's slurmctld state / mysql schema isn't compatible with another version's.
+
+### Automated test scripts (the acceptance gate)
+
+`scripts/smoke-test.sh` and `scripts/test-all-combos.sh` codify the manual CLI/REST checks below into pass/fail gates. **Any new requirement isn't done until these pass** (at minimum `smoke-test.sh` against whatever combo the change touches; run `test-all-combos.sh` when the change could plausibly affect more than one combo).
+
+```bash
+# Test whatever combo is currently `docker compose up -d` (assumes it's already up)
+scripts/smoke-test.sh
+
+# Test all 4 combos: down -v -> switch .env -> build -> up -> smoke-test.sh -> down -v, per combo
+# Restores your original .env when done; prints a combo x PASS/FAIL summary; exits non-zero on any failure
+scripts/test-all-combos.sh
+```
+
+`smoke-test.sh` checks: cluster readiness (2 idle nodes), no exited containers, mysql healthy, a full `sbatch`/`sacct` round trip, and a full REST round trip (ping/nodes/partitions/job submit-query-cancel/slurmdb jobs). It determines the REST API version by running `sinfo -V` and mapping the Slurm version to its REST version (`24.05.x` → `v0.0.40`, `23.02.x` → `v0.0.39`) — **not** by parsing `/openapi/v3`'s path listing, which is unreliable: on 24.05.4 that document only lists `v0.0.39` paths even though `v0.0.40` also works and is the version actually reported in responses' `meta.slurm.release`.
 
 ### CLI smoke tests
 
@@ -42,6 +63,8 @@ docker compose exec login bash -c 'srun hostname'
 ```
 
 ### REST API smoke tests
+
+URL path version depends on the active combo: `v0.0.40` for 24.05.4, `v0.0.39` for 23.02.6 (examples below use `v0.0.40`).
 
 ```bash
 TOKEN=$(docker compose exec controller runuser -u testuser -- scontrol token username=testuser | cut -d= -f2)
@@ -68,7 +91,7 @@ If `localhost:6820`/`localhost:2222` aren't reachable from your shell but `docke
 
 ## Architecture
 
-**One image, role-selected by command.** `docker/Dockerfile` multi-stage builds Slurm RPMs in a `builder` stage (`rockylinux:9` + `rpmbuild -ta --with slurmrestd`) and installs them into a slim `final` stage. Every service in `docker-compose.yml` uses the same `slurm-cluster:${SLURM_VERSION}` image; `scripts/entrypoint.sh` dispatches on the container's `command` (`slurmdbd|slurmctld|slurmd|login|slurmrestd`) to decide what to actually run (munge setup, wait-for-dependency TCP checks, then `exec` the right daemon).
+**One image per (OS, Slurm version) combo, role-selected by command.** `docker/Dockerfile.rockylinux` (`rockylinux:9` + `rpmbuild -ta --with slurmrestd`, builder stage produces RPMs installed into final) and `docker/Dockerfile.ubuntu` (`ubuntu:24.04` + plain `./configure --prefix=/usr && make install`, since Slurm's bundled `debian/` packaging dir only exists from the 23.11 release onward — it's absent from the 23.02.6 tarball this repo also targets, so autotools is used for both versions instead) both take the same `ARG SLURM_VERSION` and converge on an identical final-stage contract (binary paths, dirs, users), so `scripts/entrypoint.sh` and `config/` are shared unmodified across all 4 combos. `docker-compose.yml` picks the Dockerfile via `.env`'s `BASE_OS_FAMILY` (`dockerfile: docker/Dockerfile.${BASE_OS_FAMILY}`). Every service uses the same `slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}` image; `scripts/entrypoint.sh` dispatches on the container's `command` (`slurmdbd|slurmctld|slurmd|login|slurmrestd`) to decide what to actually run (munge setup, wait-for-dependency TCP checks, then `exec` the right daemon).
 
 **Config/secrets are baked into the image at build time (`COPY`), not bind-mounted at runtime.** This is deliberate: some Docker setups (e.g. the devcontainer this was built in, where the Docker daemon runs on a different host/VM) don't allow bind-mounting the repo checkout path (`mounts denied`). Baking in avoids that entirely, at the cost that **any change to `config/*.conf` or the `secrets/*.key` files requires `docker compose build`, not just a restart.**
 
@@ -77,12 +100,13 @@ If `localhost:6820`/`localhost:2222` aren't reachable from your shell but `docke
 **Dual auth (munge + JWT), and why slurmrestd is special.** `AuthType=auth/munge` is the cluster-wide default; `AuthAltTypes=auth/jwt` lets JWT also be accepted. Slurm's auth framework always uses whichever plugin loaded *first* (`AuthType`) to authorize "act as another user" calls — munge refuses that outright. `SLURM_JWT=daemon` (value irrelevant, only presence matters) is set only on `slurmrestd` in `docker-compose.yml`; Slurm detects it at startup and swaps that process's *own* effective `AuthType` to `auth/jwt` (see upstream `src/interfaces/auth.c`'s `auth_g_init()`), which does allow impersonation. No other daemon gets this env var. Because slurmrestd's effective identity is then JWT, `slurmdbd.conf.template` also needs `AuthAltTypes=auth/jwt` so `slurmdbd` can understand slurmrestd's TRES lookups (used behind `/nodes`, `/partitions`).
 
 **Other non-obvious constraints baked into `config/` and `entrypoint.sh`:**
-- `CgroupPlugin=disabled` (`cgroup.conf`) + `ProctrackType=proctrack/linuxproc` (`slurm.conf`): containers have no cgroup delegation and no host systemd/dbus socket for `slurmd` to create a scope on, so cgroups are skipped entirely — no real resource isolation, this is a logical cluster for API dev only.
+- `CgroupPlugin=cgroup/v1` (`cgroup.conf`) + `ProctrackType=proctrack/linuxproc` (`slurm.conf`): containers have no cgroup delegation. `CgroupPlugin=disabled` would be the simplest way to skip cgroups entirely, but that value only exists from Slurm 23.11+ — 23.02.6 (also targeted here) only ships `cgroup/v1`/`cgroup/v2` plugins, and `autodetect` picks `cgroup/v2`, which tries to reach the host systemd/dbus bus to create a scope and fails in a container. `cgroup/v1` manipulates cgroupfs directly instead, so it initializes cleanly on both versions — no real resource isolation either way, this is a logical cluster for API dev only.
 - `munged` must own its key/state dirs as `root`, not `munge` — its security check runs before it drops privileges internally.
-- `slurmrestd` runs as root with `SLURMRESTD_SECURITY=disable_user_check,disable_unshare_sysv,disable_unshare_files` — needed to impersonate arbitrary users and because containers lack `CAP_SYS_ADMIN` for its normal `unshare(2)` sandboxing. Only `rest_auth/jwt` and `rest_auth/local` are built (no `rest_auth/munge`), so `-a jwt` is the only usable REST auth mode.
+- `slurmrestd` runs as root with `SLURMRESTD_SECURITY=disable_user_check,disable_unshare_sysv,disable_unshare_files` — needed to impersonate arbitrary users and because containers lack `CAP_SYS_ADMIN` for its normal `unshare(2)` sandboxing. Only `rest_auth/jwt` and `rest_auth/local` are built (no `rest_auth/munge`), so `-a jwt` is the only usable REST auth mode. Confirmed unchanged between 24.05.4 and 23.02.6.
 - `NodeName=c[1-2]` in `slurm.conf` must list every compute container's hostname — add entries there (and a matching service in `docker-compose.yml`) to add compute nodes.
+- In `docker/Dockerfile.ubuntu`: Ubuntu's `/bin/sh` is `dash`, not `bash` — the bashism `&>/dev/null` in a `RUN` guard silently backgrounds the command instead of redirecting it (dash has no `&>`), which broke the `id slurm || useradd ...` guard until rewritten as POSIX `(id slurm >/dev/null 2>&1) || useradd ...`. Also, Slurm's `--with-mysql_config=PATH` flag wants the *directory containing* the `mariadb_config`/`mysql_config` binary (`/usr/bin`), not the binary's own path or a prefix dir.
 
-**Version note:** this environment targets Slurm 24.05.4. Production runs 23.02.6, which differs meaningfully in cgroup and slurmrestd permission-check behavior — do not port settings from here to `../slurm-cluster-23.02/` (a separate sibling environment) without re-verifying against that version.
+**Version note:** all 4 combos (24.05.4/23.02.6 x rockylinux/ubuntu) are built and smoke-tested (CLI: sinfo/sbatch/squeue/sacct; REST: ping/nodes/partitions/job submit-query-cancel/slurmdb jobs). The only behavioral difference found between 24.05.4 and 23.02.6 was the `CgroupPlugin` value above — everything else in `config/` and `entrypoint.sh` is shared unmodified across all 4 combos.
 
 ## Secrets
 
