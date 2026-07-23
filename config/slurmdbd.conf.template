@@ -1,0 +1,21 @@
+AuthType=auth/munge
+# slurmrestd connects to slurmdbd directly (e.g. for TRES data behind the
+# partitions/nodes endpoints) using jwt as its effective auth type (see
+# SLURM_JWT in docker-compose.yml / entrypoint.sh); slurmdbd needs to be
+# able to understand that credential too, not just munge.
+AuthAltTypes=auth/jwt
+AuthAltParameters=jwt_key=/var/spool/slurmdbd/jwt_hs256.key
+SlurmUser=slurm
+
+DbdHost=slurmdbd
+DbdPort=6819
+
+StorageType=accounting_storage/mysql
+StorageHost=mysql
+StoragePort=3306
+StorageUser=__MYSQL_USER__
+StoragePass=__MYSQL_PASSWORD__
+StorageLoc=__MYSQL_DATABASE__
+
+LogFile=/var/log/slurm/slurmdbd.log
+PidFile=/var/run/slurmdbd.pid

@@ -1,0 +1,108 @@
+services:
+  mysql:
+    image: mariadb:10.11
+    hostname: mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks: [slurm-net]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  slurmdbd:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        SLURM_VERSION: ${SLURM_VERSION}
+    image: slurm-cluster:${SLURM_VERSION}
+    hostname: slurmdbd
+    command: ["slurmdbd"]
+    environment:
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+    volumes:
+      - slurmdbd_var:/var/spool/slurmdbd
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks: [slurm-net]
+
+  controller:
+    image: slurm-cluster:${SLURM_VERSION}
+    hostname: controller
+    command: ["slurmctld"]
+    volumes:
+      - slurmctld_var:/var/spool/slurmctld
+      - slurm_home:/home
+    depends_on: [slurmdbd]
+    networks: [slurm-net]
+
+  c1:
+    image: slurm-cluster:${SLURM_VERSION}
+    hostname: c1
+    command: ["slurmd"]
+    volumes:
+      - slurmd_c1_var:/var/spool/slurmd
+      - slurm_home:/home
+    depends_on: [controller]
+    networks: [slurm-net]
+
+  c2:
+    image: slurm-cluster:${SLURM_VERSION}
+    hostname: c2
+    command: ["slurmd"]
+    volumes:
+      - slurmd_c2_var:/var/spool/slurmd
+      - slurm_home:/home
+    depends_on: [controller]
+    networks: [slurm-net]
+
+  login:
+    image: slurm-cluster:${SLURM_VERSION}
+    hostname: login
+    command: ["login"]
+    ports:
+      - "2222:22"
+    volumes:
+      - slurm_home:/home
+    depends_on: [controller]
+    networks: [slurm-net]
+
+  slurmrestd:
+    image: slurm-cluster:${SLURM_VERSION}
+    hostname: slurmrestd
+    command: ["slurmrestd"]
+    environment:
+      # disable_unshare_*: slurmrestd otherwise sandboxes each connection
+      # with unshare(2), which needs CAP_SYS_ADMIN that containers don't have.
+      # disable_user_check: allow running as root (dev/test only -- see
+      # entrypoint.sh for why root is needed here at all).
+      SLURMRESTD_SECURITY: disable_unshare_sysv,disable_unshare_files,disable_user_check
+      # Any value works: its mere presence at startup is what matters, see
+      # entrypoint.sh's slurmrestd case.
+      SLURM_JWT: daemon
+    ports:
+      - "6820:6820"
+    depends_on: [controller]
+    networks: [slurm-net]
+
+volumes:
+  mysql_data:
+  slurmdbd_var:
+  slurmctld_var:
+  slurmd_c1_var:
+  slurmd_c2_var:
+  slurm_home:
+
+networks:
+  slurm-net:
+    driver: bridge
