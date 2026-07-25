@@ -12,8 +12,8 @@ Supports a 2x2 build matrix — Slurm `24.05.4` or `23.02.6` (production's actua
 
 ```bash
 # Pick a combo: copy the matching example env file over .env
-# (.env.rockylinux-24.05.4 / .env.rockylinux-23.02.6 / .env.ubuntu-24.05.4 / .env.ubuntu-23.02.6)
-cp .env.rockylinux-24.05.4 .env
+# (see envs/ for the full list -- e.g. envs/rockylinux-24.05.4.env)
+cp envs/rockylinux-24.05.4.env .env
 
 # One-time setup: generate munge.key + jwt_hs256.key into secrets/ (gitignored)
 ./generate-secrets.sh

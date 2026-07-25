@@ -31,10 +31,9 @@
 cd slurm-cluster
 
 # 2. 選擇要建置的組合:複製對應的範例 env 檔蓋掉 .env
-#    可選: .env.rockylinux-24.05.4 / .env.rockylinux-23.02.6 /
-#          .env.ubuntu-24.05.4     / .env.ubuntu-23.02.6
+#    可選組合請看 envs/ 資料夾底下有哪些檔案
 #    (不做這步就沿用目前 .env 裡的組合)
-cp .env.rockylinux-24.05.4 .env
+cp envs/rockylinux-24.05.4.env .env
 
 # 3. 產生本機專用的 munge key、JWT 簽章 key(僅供 dev/test,已被 .gitignore 排除)
 ./generate-secrets.sh
@@ -50,7 +49,7 @@ docker compose ps -a          # 全部應為 Up / mysql 為 (healthy)
 docker compose exec controller sinfo   # 應顯示兩個 idle 的 compute node
 ```
 
-切換組合(例如從 Rocky 換到 Ubuntu,或換 Slurm 版本)時,image tag 內含 `${SLURM_VERSION}-${BASE_OS_FAMILY}`,所以不同組合不會互相覆蓋快取的 image,但仍要走完整的 `cp .env.<combo> .env && docker compose build && docker compose up -d`(建議搭配 `docker compose down -v` 先清掉舊組合的 volume,避免不同版本的 slurmctld/mysql 狀態混用)。
+切換組合(例如從 Rocky 換到 Ubuntu,或換 Slurm 版本)時,image tag 內含 `${SLURM_VERSION}-${BASE_OS_FAMILY}`,所以不同組合不會互相覆蓋快取的 image,但仍要走完整的 `cp envs/<combo>.env .env && docker compose build && docker compose up -d`(建議搭配 `docker compose down -v` 先清掉舊組合的 volume,避免不同版本的 slurmctld/mysql 狀態混用)。
 
 看到
 

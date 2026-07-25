@@ -1,9 +1,13 @@
 #!/bin/bash
 # Runs scripts/smoke-test.sh across the full (Slurm version x base OS)
-# matrix: for each .env.<combo> file, switch to it, rebuild from a clean
+# matrix: for each envs/<combo>.env file, switch to it, rebuild from a clean
 # volume state, bring the cluster up, run the smoke test, tear down, and
 # move on to the next combo regardless of pass/fail. Prints a summary
 # table at the end and exits non-zero if any combo failed.
+#
+# The combo list is discovered from envs/*.env rather than hardcoded, so
+# adding a new Slurm version/OS combo is just dropping a new envs/*.env file
+# -- nothing in this script needs to change.
 #
 # smoke-test.sh now includes the elastic/cloud-bursting pool (dynamic[1-2])
 # checks, so each combo takes a couple of minutes given SuspendTime=30s --
@@ -20,7 +24,16 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-COMBOS=(rockylinux-24.05.4 rockylinux-23.02.6 ubuntu-24.05.4 ubuntu-23.02.6)
+COMBOS=()
+for f in envs/*.env; do
+    [ -e "$f" ] || continue
+    combo="$(basename "$f" .env)"
+    COMBOS+=("$combo")
+done
+if [ "${#COMBOS[@]}" -eq 0 ]; then
+    echo "No envs/*.env files found -- nothing to test." >&2
+    exit 1
+fi
 
 teardown() {
     docker compose down -v >/dev/null 2>&1
@@ -51,14 +64,7 @@ for combo in "${COMBOS[@]}"; do
     echo "# Combo: $combo"
     echo "########################################"
 
-    if [ ! -f ".env.$combo" ]; then
-        echo "SKIP: .env.$combo not found"
-        RESULTS[$combo]="SKIP (no .env.$combo)"
-        OVERALL=1
-        continue
-    fi
-
-    cp ".env.$combo" .env
+    cp "envs/$combo.env" .env
     teardown
 
     BUILD_LOG=$(mktemp)
