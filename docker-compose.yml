@@ -1,8 +1,8 @@
 # Pinned so the network/volume names it produces (slurm-cluster_slurm-net,
 # slurm-cluster_slurmd_*_var, ...) are stable regardless of what directory
-# this repo is checked out into -- entrypoint.sh's controller startup logic
-# hardcodes those names to auto-provision the dynamic[1-2] elastic pool (see
-# the controller service below), so a project-name drift would break it.
+# this repo is checked out into -- scripts/slurm-resume.sh hardcodes those
+# names to build each dynamic[1-2] elastic pool node fresh on every resume
+# (see the controller service below), so a project-name drift would break it.
 name: slurm-cluster
 
 services:
@@ -48,27 +48,20 @@ services:
     hostname: controller
     command: ["slurmctld"]
     environment:
-      # entrypoint.sh's slurmctld startup uses this to auto-create the
-      # dynamic[1-2] containers (see below) with the same image it's
-      # running -- keeps that logic from having to self-discover it.
+      # entrypoint.sh writes this to /etc/slurm-image at slurmctld startup,
+      # for scripts/slurm-resume.sh (invoked as ResumeProgram with a
+      # Slurm-constructed environment, not this one) to read -- see its
+      # comments for why every resume `docker create`s a brand new
+      # dynamic[1-2] container from this image rather than reusing one.
       SLURM_IMAGE: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
     volumes:
       - slurmctld_var:/var/spool/slurmctld
       - slurm_home:/home
       # Lets ResumeProgram/SuspendProgram (scripts/slurm-resume.sh,
-      # slurm-suspend.sh) `docker start`/`docker stop` the dynamic[1-2]
-      # containers. Dev/test only: this grants the controller container
-      # root-equivalent control over the host's Docker daemon.
-      #
-      # entrypoint.sh also uses this same socket, on every slurmctld
-      # startup, to `docker create` dynamic1/dynamic2 (stopped) if they
-      # don't already exist -- see its slurmctld case. That's what lets
-      # `docker compose up -d` alone be enough for the elastic pool to
-      # work: dynamic[1-2] are deliberately NOT defined as services in this
-      # file (a normal service would either be started by `up`, defeating
-      # "powered off until needed", or need the `elastic` profile trick
-      # this repo used to rely on, which required a separate manual
-      # `docker compose --profile elastic create` step after every `up`).
+      # slurm-suspend.sh) `docker create`/`docker rm` the dynamic[1-2]
+      # containers on every power cycle. Dev/test only: this grants the
+      # controller container root-equivalent control over the host's Docker
+      # daemon.
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on: [slurmdbd]
     networks: [slurm-net]
@@ -95,11 +88,12 @@ services:
 
   # dynamic1/dynamic2 (the elastic/cloud-bursting pool, State=CLOUD in
   # config/slurm.conf) are deliberately NOT service entries here -- see the
-  # comment on controller's docker.sock mount above. entrypoint.sh creates
-  # them directly (same image, hostname, network, and slurmd_dynamic*_var /
-  # slurm_home volumes a service block would have used) when slurmctld
-  # starts, and slurmctld itself starts/stops them under load via
-  # scripts/slurm-resume.sh / slurm-suspend.sh.
+  # comment on controller's docker.sock mount above. There's nothing for
+  # `docker compose up -d` to start: scripts/slurm-resume.sh creates each one
+  # from scratch (same image, hostname, network, and slurmd_dynamic*_var /
+  # slurm_home volumes a service block would have used) on every resume, and
+  # scripts/slurm-suspend.sh destroys it again on every suspend -- see those
+  # scripts' comments for why.
 
   login:
     image: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
@@ -137,10 +131,11 @@ volumes:
   slurmd_persistent1_var:
   slurmd_persistent2_var:
   slurm_home:
-  # slurmd_dynamic1_var/slurmd_dynamic2_var are NOT declared here -- they're
-  # created directly (as plain named volumes, not Compose-managed) by
-  # entrypoint.sh alongside the dynamic1/dynamic2 containers. See the
-  # controller service above and scripts/entrypoint.sh's slurmctld case.
+  # slurmd_dynamic1_var/slurmd_dynamic2_var are NOT declared here -- each is
+  # created fresh (as a plain named volume, not Compose-managed) by
+  # scripts/slurm-resume.sh on every resume, and destroyed again by
+  # scripts/slurm-suspend.sh on every suspend. See the controller service
+  # above.
 
 networks:
   slurm-net:

@@ -13,11 +13,12 @@
 # checks, so each combo takes a couple of minutes given SuspendTime=30s --
 # a full run across all 4 combos takes noticeably longer than before.
 #
-# dynamic1/dynamic2 are NOT docker-compose.yml services (entrypoint.sh
-# creates them directly -- see its slurmctld case), so plain `docker compose
-# down -v` doesn't know about them; every teardown here also explicitly
-# removes their container and volume so a leftover from one combo can't leak
-# (wrong image, stale node records) into the next combo's run.
+# dynamic1/dynamic2 are NOT docker-compose.yml services -- slurm-resume.sh
+# creates them fresh on every resume and slurm-suspend.sh destroys them again
+# on every suspend (see those scripts), so plain `docker compose down -v`
+# doesn't know about them. Every teardown here also explicitly removes their
+# container and volume as a defensive fallback, in case a run was
+# interrupted mid-cycle and left one behind to leak into the next combo.
 #
 # This is the full acceptance gate for this repo: a change isn't done
 # until this passes clean for every combo it could plausibly affect.

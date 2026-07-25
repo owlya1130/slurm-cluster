@@ -49,8 +49,9 @@ ok "cluster reports 2 idle nodes"
 # ---- container status ----
 section "Container status"
 # dynamic1/dynamic2 are the elastic pool (see CLAUDE.md) -- SuspendProgram
-# legitimately stops them ("Exited (0)") whenever they've been idle, so
-# they're excluded here; any *other* exited container is a real failure.
+# destroys them outright when idle (not just stops them), but exclude them
+# here too in case a check runs mid-cycle and catches one briefly Exited
+# before removal; any *other* exited container is a real failure.
 EXITED=$(docker compose ps -a | grep Exited | grep -vE '^dynamic[12] ')
 if [ -n "$EXITED" ]; then
     bad "container-status" "one or more containers exited: $EXITED"
@@ -173,29 +174,23 @@ else
 fi
 
 # ---- elastic/cloud-bursting pool (dynamic partition) ----
-# dynamic1/dynamic2 are auto-provisioned (created, not started) by
-# entrypoint.sh's slurmctld startup case -- not by docker compose -- so a
-# plain `docker compose up -d` deploy is enough for the elastic pool to work.
-# Just verify that actually happened rather than (re-)creating them here.
-section "Ensure dynamic[1-2] containers exist (created, not started)"
-if docker inspect dynamic1 >/dev/null 2>&1 && docker inspect dynamic2 >/dev/null 2>&1; then
-    ok "dynamic1/dynamic2 containers present"
-else
-    bad "dynamic-provision" "dynamic1/dynamic2 containers do not exist -- controller's entrypoint.sh should have created them at slurmctld startup"
-fi
-
-section "Baseline: dynamic nodes powered down"
+# dynamic1/dynamic2 are never pre-created: scripts/slurm-resume.sh builds
+# each one from scratch on every resume and scripts/slurm-suspend.sh
+# destroys it (container + its local volume) on every suspend, so between
+# cycles neither container should exist at all -- not just be stopped. See
+# those scripts' comments for why (mirrors real cloud-bursting instances).
+section "Baseline: dynamic nodes powered down, no leftover container"
 BASE_STATE=$(docker compose exec -T controller sinfo -N -h -o "%N %t" 2>/dev/null | grep -E '^dynamic[12] ')
 echo "  $BASE_STATE"
 if echo "$BASE_STATE" | grep -q '~'; then
-    ok "dynamic1/dynamic2 report powered-down state (~)"
+    ok "dynamic1/dynamic2 report powered-down state (~) in Slurm"
 else
     bad "baseline-state" "expected dynamic[1-2] state to carry a '~' (powered down) suffix, got: $BASE_STATE"
 fi
-if node_running dynamic1 || node_running dynamic2; then
-    bad "baseline-containers" "dynamic1/dynamic2 already running before the test started"
+if docker inspect dynamic1 >/dev/null 2>&1 || docker inspect dynamic2 >/dev/null 2>&1; then
+    bad "baseline-containers" "dynamic1/dynamic2 container(s) already exist before the test started -- a previous suspend may not have fully destroyed them"
 else
-    ok "dynamic1/dynamic2 containers not running"
+    ok "no leftover dynamic1/dynamic2 container"
 fi
 
 section "Saturate persistent[1-2] to force a resume, plus a dynamic-only job"
@@ -270,19 +265,19 @@ if [ -n "$DYNJID" ]; then
     fi
 fi
 
-section "Wait for dynamic1/dynamic2 to power back down (SuspendProgram, SuspendTime=30s)"
+section "Wait for dynamic1/dynamic2 to be destroyed (SuspendProgram, SuspendTime=30s)"
 SUSPENDED=0
 for _ in $(seq 1 40); do
-    if ! node_running dynamic1 && ! node_running dynamic2; then
+    if ! docker inspect dynamic1 >/dev/null 2>&1 && ! docker inspect dynamic2 >/dev/null 2>&1; then
         SUSPENDED=1
         break
     fi
     sleep 3
 done
 if [ "$SUSPENDED" -eq 1 ]; then
-    ok "dynamic1/dynamic2 containers stopped again (SuspendProgram fired)"
+    ok "dynamic1/dynamic2 containers fully destroyed again (SuspendProgram fired)"
 else
-    bad "suspend" "dynamic node container(s) still running ~120s after jobs completed"
+    bad "suspend" "dynamic node container(s) still exist ~120s after jobs completed"
     docker compose exec -T controller cat /var/log/slurm/power-save.log 2>&1 | tail -20
 fi
 

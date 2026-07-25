@@ -66,39 +66,15 @@ case "$ROLE" in
             fi
             usermod -aG "$DOCKER_GRP" slurm
 
-            # Auto-provision the elastic pool: dynamic[1-2] in slurm.conf need
-            # a matching (stopped) container to already exist before
-            # ResumeProgram's `docker start` has anything to find -- without
-            # this, sbatch -p dynamic just hangs for ResumeTimeout (60s) and
-            # the node gets marked DOWN. dynamic1/dynamic2 are deliberately
-            # not `docker compose up -d` services (see docker-compose.yml),
-            # so create their shells here instead, every time slurmctld
-            # starts. Network/volume names match the `name: slurm-cluster`
-            # pinned in docker-compose.yml.
-            #
-            # If a container by that name already exists but from a
-            # different image (e.g. after switching .env to a different
-            # Slurm version/OS combo without a `docker compose down -v` in
-            # between), replace it -- otherwise dynamic[1-2] would silently
-            # keep running the old combo's image.
-            for node in dynamic1 dynamic2; do
-                EXISTING_IMAGE=$(docker inspect --format '{{.Config.Image}}' "$node" 2>/dev/null || true)
-                if [ -n "$EXISTING_IMAGE" ] && [ "$EXISTING_IMAGE" != "$SLURM_IMAGE" ]; then
-                    docker rm -f "$node" >/dev/null 2>&1 || true
-                    EXISTING_IMAGE=""
-                fi
-                if [ -z "$EXISTING_IMAGE" ]; then
-                    docker create \
-                        --name "$node" \
-                        --hostname "$node" \
-                        --network slurm-cluster_slurm-net \
-                        --network-alias "$node" \
-                        -v "slurm-cluster_slurmd_${node}_var:/var/spool/slurmd" \
-                        -v "slurm-cluster_slurm_home:/home" \
-                        "$SLURM_IMAGE" \
-                        slurmd
-                fi
-            done
+            # slurm-resume.sh needs to know which image to `docker create`
+            # dynamic[1-2] from (see its comments for why every resume builds
+            # a brand new container rather than reusing one). It runs as
+            # SlurmUser, invoked by slurmctld as ResumeProgram -- Slurm does
+            # not pass its own process environment through to that program,
+            # so $SLURM_IMAGE (set via docker-compose.yml on this container)
+            # has to be handed off through a file instead of relying on env
+            # inheritance.
+            echo "$SLURM_IMAGE" > /etc/slurm-image
         fi
         exec runuser -u slurm -- /usr/sbin/slurmctld -D -vvv
         ;;
