@@ -11,24 +11,28 @@
 			"moby": false
 		}
 	},
+	// Persist Claude Code's login across rebuilds: the OAuth token lives in
+	// ~/.claude/.credentials.json, so putting ~/.claude on a named volume
+	// (instead of the container's writable layer) keeps you logged in.
+	// Volume name is derived from the workspace folder name so this whole
+	// .devcontainer/ can be copied into other projects unmodified -- each
+	// gets its own volume instead of colliding on one shared name.
+	"mounts": [
+		"source=${localWorkspaceFolderBasename}-claude-code-config,target=/home/vscode/.claude,type=volume"
+	],
+	"postCreateCommand": "sudo chown -R \"$(whoami)\":\"$(whoami)\" \"$HOME/.claude\" && touch \"$HOME/.claude/.claude.json.store\" && [ -L \"$HOME/.claude.json\" ] || (rm -f \"$HOME/.claude.json\" && ln -s \"$HOME/.claude/.claude.json.store\" \"$HOME/.claude.json\")",
 	"customizations": {
 		"vscode": {
 			"extensions": [
 				"anthropic.claude-code"
 			],
-		"settings": {
-			"claudeCode.useTerminal": true
-		}
+			"settings": {
+				"claudeCode.useTerminal": true
+			}
 		}
 	}
-	// Features to add to the dev container. More info: https://containers.dev/features.
-	// "features": {},
 	// Use 'forwardPorts' to make a list of ports inside the container available locally.
 	// "forwardPorts": [],
-	// Use 'postCreateCommand' to run commands after the container is created.
-	// "postCreateCommand": "uname -a",
-	// Configure tool-specific properties.
-	// "customizations": {},
 	// Uncomment to connect as root instead. More info: https://aka.ms/dev-containers-non-root.
 	// "remoteUser": "root"
 }
