@@ -5,6 +5,10 @@
 # for every combo it's expected to affect (scripts/test-all-combos.sh runs
 # it across the full matrix). Assumes the cluster is already brought up;
 # this script only tests, it does not build/deploy.
+#
+# Includes the elastic/cloud-bursting pool (dynamic[1-2]) acceptance checks,
+# so a full run takes a couple of minutes given SuspendTime=30s -- there is
+# no separate fast-only variant.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -15,6 +19,10 @@ FAILED_CHECKS=()
 ok()  { PASS=$((PASS + 1)); echo "  OK   $1"; }
 bad() { FAIL=$((FAIL + 1)); FAILED_CHECKS+=("$1"); echo "  FAIL $1: $2" >&2; }
 section() { echo; echo "== $1 =="; }
+
+node_running() {
+    docker ps --filter "name=^${1}$" --format '{{.Names}}' | grep -q "^${1}\$"
+}
 
 COMBO="${BASE_OS_FAMILY:-$(grep -E '^BASE_OS_FAMILY=' .env 2>/dev/null | cut -d= -f2)}-${SLURM_VERSION:-$(grep -E '^SLURM_VERSION=' .env 2>/dev/null | cut -d= -f2)}"
 echo "Testing combo: $COMBO"
@@ -33,17 +41,21 @@ if [ "$READY" -ne 1 ]; then
     bad "cluster-ready" "controller never reported 2 idle nodes within 60s"
     echo
     echo "Cannot continue without a ready cluster. Recent logs:"
-    docker compose logs --tail=20 controller c1 c2 2>&1
+    docker compose logs --tail=20 controller persistent1 persistent2 2>&1
     exit 1
 fi
 ok "cluster reports 2 idle nodes"
 
 # ---- container status ----
 section "Container status"
-if docker compose ps -a | grep -q "Exited"; then
-    bad "container-status" "one or more containers exited: $(docker compose ps -a | grep Exited)"
+# dynamic1/dynamic2 are the elastic pool (see CLAUDE.md) -- SuspendProgram
+# legitimately stops them ("Exited (0)") whenever they've been idle, so
+# they're excluded here; any *other* exited container is a real failure.
+EXITED=$(docker compose ps -a | grep Exited | grep -vE '^dynamic[12] ')
+if [ -n "$EXITED" ]; then
+    bad "container-status" "one or more containers exited: $EXITED"
 else
-    ok "no exited containers"
+    ok "no unexpectedly exited containers"
 fi
 if docker compose ps mysql | grep -q "healthy"; then
     ok "mysql healthy"
@@ -72,10 +84,10 @@ else
         bad "sacct" "job $JOBID did not reach COMPLETED (last state: $STATE)"
     fi
     HOSTOUT=$(docker compose exec -T login cat "$OUTFILE" 2>&1 | tr -d '[:space:]')
-    if echo "$HOSTOUT" | grep -qE '^c[12]$'; then
+    if echo "$HOSTOUT" | grep -qE '^persistent[12]$'; then
         ok "job output is a compute node hostname ($HOSTOUT)"
     else
-        bad "job-output" "expected c1 or c2, got: $HOSTOUT"
+        bad "job-output" "expected persistent1 or persistent2, got: $HOSTOUT"
     fi
     docker compose exec -T login rm -f "$OUTFILE" >/dev/null 2>&1 || true
 fi
@@ -113,18 +125,21 @@ else
             bad "rest-ping" "expected UP, got: $PING_STATE"
         fi
 
+        # 4, not 2: persistent[1-2] (persistent partition) plus dynamic[1-2]
+        # (dynamic partition, State=CLOUD -- still a node record even while
+        # powered down). See CLAUDE.md's "Elastic/cloud-bursting pool" section.
         NODE_COUNT=$(docker compose exec -T controller bash -c "curl -s -H 'X-SLURM-USER-NAME: testuser' -H 'X-SLURM-USER-TOKEN: $TOKEN' http://slurmrestd:6820/slurm/$REST_VER/nodes | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d[\"nodes\"]))'" 2>/dev/null)
-        if [ "$NODE_COUNT" = "2" ]; then
-            ok "REST nodes returns 2 nodes"
+        if [ "$NODE_COUNT" = "4" ]; then
+            ok "REST nodes returns 4 nodes"
         else
-            bad "rest-nodes" "expected 2, got: $NODE_COUNT"
+            bad "rest-nodes" "expected 4, got: $NODE_COUNT"
         fi
 
         PART_COUNT=$(docker compose exec -T controller bash -c "curl -s -H 'X-SLURM-USER-NAME: testuser' -H 'X-SLURM-USER-TOKEN: $TOKEN' http://slurmrestd:6820/slurm/$REST_VER/partitions | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d[\"partitions\"]))'" 2>/dev/null)
-        if [ "$PART_COUNT" -ge 1 ] 2>/dev/null; then
-            ok "REST partitions returns data ($PART_COUNT partition(s))"
+        if [ "$PART_COUNT" -eq 2 ] 2>/dev/null; then
+            ok "REST partitions returns 2 partitions (persistent, dynamic)"
         else
-            bad "rest-partitions" "expected >=1, got: $PART_COUNT"
+            bad "rest-partitions" "expected 2, got: $PART_COUNT"
         fi
 
         RJOBID=$(docker compose exec -T controller bash -c "curl -s -X POST -H 'X-SLURM-USER-NAME: testuser' -H 'X-SLURM-USER-TOKEN: $TOKEN' -H 'Content-Type: application/json' -d '{\"script\": \"#!/bin/bash\nsleep 30\", \"job\": {\"name\": \"smoketest\", \"tasks\": 1, \"current_working_directory\": \"/tmp\", \"environment\": {\"PATH\": \"/bin:/usr/bin\"}}}' http://slurmrestd:6820/slurm/$REST_VER/job/submit | python3 -c 'import json,sys; print(json.load(sys.stdin).get(\"job_id\",\"\"))'" 2>/dev/null)
@@ -155,6 +170,120 @@ else
             bad "rest-slurmdb-jobs" "unexpected response shape"
         fi
     fi
+fi
+
+# ---- elastic/cloud-bursting pool (dynamic partition) ----
+# dynamic1/dynamic2 are auto-provisioned (created, not started) by
+# entrypoint.sh's slurmctld startup case -- not by docker compose -- so a
+# plain `docker compose up -d` deploy is enough for the elastic pool to work.
+# Just verify that actually happened rather than (re-)creating them here.
+section "Ensure dynamic[1-2] containers exist (created, not started)"
+if docker inspect dynamic1 >/dev/null 2>&1 && docker inspect dynamic2 >/dev/null 2>&1; then
+    ok "dynamic1/dynamic2 containers present"
+else
+    bad "dynamic-provision" "dynamic1/dynamic2 containers do not exist -- controller's entrypoint.sh should have created them at slurmctld startup"
+fi
+
+section "Baseline: dynamic nodes powered down"
+BASE_STATE=$(docker compose exec -T controller sinfo -N -h -o "%N %t" 2>/dev/null | grep -E '^dynamic[12] ')
+echo "  $BASE_STATE"
+if echo "$BASE_STATE" | grep -q '~'; then
+    ok "dynamic1/dynamic2 report powered-down state (~)"
+else
+    bad "baseline-state" "expected dynamic[1-2] state to carry a '~' (powered down) suffix, got: $BASE_STATE"
+fi
+if node_running dynamic1 || node_running dynamic2; then
+    bad "baseline-containers" "dynamic1/dynamic2 already running before the test started"
+else
+    ok "dynamic1/dynamic2 containers not running"
+fi
+
+section "Saturate persistent[1-2] to force a resume, plus a dynamic-only job"
+JOBIDS=()
+for _ in 1 2 3; do
+    OUT=$(docker compose exec -T login bash -c "sbatch --partition=persistent,dynamic --wrap='sleep 45' --cpus-per-task=2 -o /dev/null" 2>&1)
+    JID=$(echo "$OUT" | grep -oE '[0-9]+$' || true)
+    [ -n "$JID" ] && JOBIDS+=("$JID")
+done
+if [ "${#JOBIDS[@]}" -eq 3 ]; then
+    ok "submitted 3 overflow jobs (${JOBIDS[*]}), requesting 6 CPUs against persistent[1-2]'s 4"
+else
+    bad "submit-load" "expected 3 overflow job ids, got: ${JOBIDS[*]:-none}"
+fi
+
+# Also cover a job pinned to *only* the dynamic partition (no persistent
+# fallback) -- distinct code path from the overflow case above, since a job
+# that never lists persistent must still be schedulable once the node powers
+# on, not just able to piggyback on an already-saturated partition.
+DYNOUT=$(docker compose exec -T login bash -c "sbatch --partition=dynamic --wrap='hostname' -o /dev/null" 2>&1)
+DYNJID=$(echo "$DYNOUT" | grep -oE '[0-9]+$' || true)
+if [ -n "$DYNJID" ]; then
+    ok "submitted dynamic-only job $DYNJID (--partition=dynamic, no persistent fallback)"
+else
+    bad "submit-dynamic-only" "expected a job id, got: $DYNOUT"
+fi
+
+section "Wait for dynamic1/dynamic2 to power on (ResumeProgram)"
+RESUMED=0
+for _ in $(seq 1 40); do
+    if node_running dynamic1 || node_running dynamic2; then
+        RESUMED=1
+        break
+    fi
+    sleep 3
+done
+if [ "$RESUMED" -eq 1 ]; then
+    ok "at least one dynamic node container is running (ResumeProgram fired)"
+else
+    bad "resume" "no dynamic node container started within ~120s"
+    docker compose exec -T controller cat /var/log/slurm/power-save.log 2>&1 | tail -20
+fi
+
+section "Wait for queued jobs to complete"
+ALL_JOBIDS=("${JOBIDS[@]}")
+[ -n "$DYNJID" ] && ALL_JOBIDS+=("$DYNJID")
+ALL_DONE=1
+for jid in "${ALL_JOBIDS[@]}"; do
+    STATE=""
+    for _ in $(seq 1 40); do
+        STATE=$(docker compose exec -T controller sacct -j "$jid" -o State -n 2>/dev/null | head -1 | tr -d '[:space:]')
+        [ "$STATE" = "COMPLETED" ] && break
+        sleep 3
+    done
+    if [ "$STATE" != "COMPLETED" ]; then
+        ALL_DONE=0
+        echo "  job $jid ended in state: $STATE" >&2
+    fi
+done
+if [ "$ALL_DONE" -eq 1 ]; then
+    ok "all jobs (overflow + dynamic-only) reached COMPLETED"
+else
+    bad "job-completion" "one or more jobs did not complete"
+fi
+
+if [ -n "$DYNJID" ]; then
+    DYNNODE=$(docker compose exec -T controller sacct -j "$DYNJID" -o NodeList -n 2>/dev/null | head -1 | tr -d '[:space:]')
+    if echo "$DYNNODE" | grep -qE '^dynamic[12]$'; then
+        ok "dynamic-only job $DYNJID ran on $DYNNODE"
+    else
+        bad "dynamic-only-node" "expected dynamic1 or dynamic2, got: $DYNNODE"
+    fi
+fi
+
+section "Wait for dynamic1/dynamic2 to power back down (SuspendProgram, SuspendTime=30s)"
+SUSPENDED=0
+for _ in $(seq 1 40); do
+    if ! node_running dynamic1 && ! node_running dynamic2; then
+        SUSPENDED=1
+        break
+    fi
+    sleep 3
+done
+if [ "$SUSPENDED" -eq 1 ]; then
+    ok "dynamic1/dynamic2 containers stopped again (SuspendProgram fired)"
+else
+    bad "suspend" "dynamic node container(s) still running ~120s after jobs completed"
+    docker compose exec -T controller cat /var/log/slurm/power-save.log 2>&1 | tail -20
 fi
 
 # ---- summary ----

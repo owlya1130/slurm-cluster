@@ -14,7 +14,7 @@
 | `mysql` | - | MariaDB,slurmdbd 的 accounting 儲存 |
 | `slurmdbd` | accounting daemon | 連 mysql,提供 job/association 歷史紀錄 |
 | `controller` | slurmctld | 排程主控,`hostname=controller` |
-| `c1`, `c2` | slurmd | 2 個 compute node |
+| `persistent1`, `persistent2` | slurmd | 2 個 compute node |
 | `login` | 登入節點 | 跑 sshd,對外開 `localhost:2222`,帳號 `testuser`/`testuser` |
 | `slurmrestd` | REST API | 對外開 `localhost:6820`,JWT 認證,API 版本依 Slurm 版本而定(24.05.4 為 `v0.0.40`,23.02.6 為 `v0.0.39`) |
 
@@ -55,8 +55,9 @@ docker compose exec controller sinfo   # 應顯示兩個 idle 的 compute node
 看到
 
 ```
-PARTITION AVAIL  TIMELIMIT  NODES  STATE NODELIST
-debug*       up   infinite      2   idle c[1-2]
+PARTITION   AVAIL  TIMELIMIT  NODES  STATE NODELIST
+persistent*    up   infinite      2   idle persistent[1-2]
+dynamic        up   infinite      2  idle~ dynamic[1-2]
 ```
 
 就代表叢集已經完全就緒。
@@ -112,7 +113,7 @@ docker compose exec login cat /home/testuser/out.log
 
 # 查看 partition / node 詳情
 docker compose exec controller scontrol show partition
-docker compose exec controller scontrol show node c1
+docker compose exec controller scontrol show node persistent1
 
 # 取消一個正在跑的 job
 docker compose exec login bash -c 'sbatch --wrap="sleep 60" -o /home/testuser/sleep.log'

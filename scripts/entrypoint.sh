@@ -52,6 +52,54 @@ case "$ROLE" in
         setup_jwt_key /var/spool/slurmctld
         wait_for_tcp slurmdbd 6819
         chown -R slurm:slurm /var/spool/slurmctld
+        # ResumeProgram/SuspendProgram (slurm-resume.sh/slurm-suspend.sh) run
+        # as SlurmUser (slurm) and need to reach the docker.sock bind-mounted
+        # in from the host (see docker-compose.yml) to power dynamic[1-2]
+        # on/off. The socket's GID varies per host, so it can't be baked into
+        # the image -- join (or create) a group matching it at startup.
+        if [ -S /var/run/docker.sock ]; then
+            DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+            DOCKER_GRP=$(getent group "$DOCKER_GID" | cut -d: -f1)
+            if [ -z "$DOCKER_GRP" ]; then
+                DOCKER_GRP=dockerhost
+                groupadd -g "$DOCKER_GID" "$DOCKER_GRP"
+            fi
+            usermod -aG "$DOCKER_GRP" slurm
+
+            # Auto-provision the elastic pool: dynamic[1-2] in slurm.conf need
+            # a matching (stopped) container to already exist before
+            # ResumeProgram's `docker start` has anything to find -- without
+            # this, sbatch -p dynamic just hangs for ResumeTimeout (60s) and
+            # the node gets marked DOWN. dynamic1/dynamic2 are deliberately
+            # not `docker compose up -d` services (see docker-compose.yml),
+            # so create their shells here instead, every time slurmctld
+            # starts. Network/volume names match the `name: slurm-cluster`
+            # pinned in docker-compose.yml.
+            #
+            # If a container by that name already exists but from a
+            # different image (e.g. after switching .env to a different
+            # Slurm version/OS combo without a `docker compose down -v` in
+            # between), replace it -- otherwise dynamic[1-2] would silently
+            # keep running the old combo's image.
+            for node in dynamic1 dynamic2; do
+                EXISTING_IMAGE=$(docker inspect --format '{{.Config.Image}}' "$node" 2>/dev/null || true)
+                if [ -n "$EXISTING_IMAGE" ] && [ "$EXISTING_IMAGE" != "$SLURM_IMAGE" ]; then
+                    docker rm -f "$node" >/dev/null 2>&1 || true
+                    EXISTING_IMAGE=""
+                fi
+                if [ -z "$EXISTING_IMAGE" ]; then
+                    docker create \
+                        --name "$node" \
+                        --hostname "$node" \
+                        --network slurm-cluster_slurm-net \
+                        --network-alias "$node" \
+                        -v "slurm-cluster_slurmd_${node}_var:/var/spool/slurmd" \
+                        -v "slurm-cluster_slurm_home:/home" \
+                        "$SLURM_IMAGE" \
+                        slurmd
+                fi
+            done
+        fi
         exec runuser -u slurm -- /usr/sbin/slurmctld -D -vvv
         ;;
 
@@ -60,7 +108,14 @@ case "$ROLE" in
         wait_for_tcp controller 6817
         mkdir -p /var/spool/slurmd
         # slurmd must stay root: it launches job steps as the submitting user.
-        exec /usr/sbin/slurmd -D -vvv
+        # -b: report boot time as slurmd's own start time, not the kernel's
+        # real boot time. Containers share the host kernel, so a `docker
+        # start` never actually changes that -- without -b, slurmctld's
+        # cloud-node resume check (which requires an updated boot time newer
+        # than the resume request) never sees one for dynamic[1-2], and the
+        # node sits "waiting for boot" until ResumeTimeout every time, no
+        # matter how fast slurmd itself comes up and registers.
+        exec /usr/sbin/slurmd -D -vvv -b
         ;;
 
     login)

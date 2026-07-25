@@ -5,12 +5,28 @@
 # move on to the next combo regardless of pass/fail. Prints a summary
 # table at the end and exits non-zero if any combo failed.
 #
+# smoke-test.sh now includes the elastic/cloud-bursting pool (dynamic[1-2])
+# checks, so each combo takes a couple of minutes given SuspendTime=30s --
+# a full run across all 4 combos takes noticeably longer than before.
+#
+# dynamic1/dynamic2 are NOT docker-compose.yml services (entrypoint.sh
+# creates them directly -- see its slurmctld case), so plain `docker compose
+# down -v` doesn't know about them; every teardown here also explicitly
+# removes their container and volume so a leftover from one combo can't leak
+# (wrong image, stale node records) into the next combo's run.
+#
 # This is the full acceptance gate for this repo: a change isn't done
 # until this passes clean for every combo it could plausibly affect.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
 COMBOS=(rockylinux-24.05.4 rockylinux-23.02.6 ubuntu-24.05.4 ubuntu-23.02.6)
+
+teardown() {
+    docker compose down -v >/dev/null 2>&1
+    docker rm -f dynamic1 dynamic2 >/dev/null 2>&1 || true
+    docker volume rm slurm-cluster_slurmd_dynamic1_var slurm-cluster_slurmd_dynamic2_var >/dev/null 2>&1 || true
+}
 
 ORIG_ENV=""
 if [ -f .env ]; then
@@ -22,7 +38,7 @@ restore_env() {
         cp "$ORIG_ENV" .env
         rm -f "$ORIG_ENV"
     fi
-    docker compose down -v >/dev/null 2>&1 || true
+    teardown
 }
 trap restore_env EXIT
 
@@ -43,7 +59,7 @@ for combo in "${COMBOS[@]}"; do
     fi
 
     cp ".env.$combo" .env
-    docker compose down -v >/dev/null 2>&1
+    teardown
 
     BUILD_LOG=$(mktemp)
     if ! docker compose build >"$BUILD_LOG" 2>&1; then
@@ -63,7 +79,7 @@ for combo in "${COMBOS[@]}"; do
         RESULTS[$combo]="UP FAILED"
         OVERALL=1
         rm -f "$UP_LOG"
-        docker compose down -v >/dev/null 2>&1
+        teardown
         continue
     fi
     rm -f "$UP_LOG"
@@ -75,7 +91,7 @@ for combo in "${COMBOS[@]}"; do
         OVERALL=1
     fi
 
-    docker compose down -v >/dev/null 2>&1
+    teardown
 done
 
 echo

@@ -66,7 +66,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libdbus-1-dev \
         perl python3 \
         openssh-server openssh-client \
-        hostname iproute2 procps which vim-tiny passwd curl \
+        hostname iproute2 procps which vim-tiny passwd curl ca-certificates \
         mariadb-client \
     && rm -rf /var/lib/apt/lists/*
 
@@ -89,7 +89,24 @@ RUN mkdir -p /etc/slurm /var/spool/slurmctld /var/spool/slurmd /var/spool/slurmd
     chown munge:munge /run/munge /var/lib/munge /var/log/munge
 
 COPY scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
+COPY scripts/slurm-resume.sh /usr/local/bin/slurm-resume.sh
+COPY scripts/slurm-suspend.sh /usr/local/bin/slurm-suspend.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/slurm-resume.sh /usr/local/bin/slurm-suspend.sh
+
+# Static docker CLI (no daemon) so the controller container can run
+# ResumeProgram/SuspendProgram against the host-mounted docker.sock (see
+# docker-compose.yml) to power the cloud[1-2] elastic pool on/off. A static
+# binary avoids adding Docker's apt repo for a CLI-only need, and keeps this
+# identical to the rockylinux Dockerfile; every role shares this image so
+# it's harmless elsewhere.
+ARG DOCKER_CLI_VERSION=26.1.4
+RUN ARCH="$(uname -m)" && \
+    case "$ARCH" in x86_64) DARCH=x86_64 ;; aarch64) DARCH=aarch64 ;; *) echo "unsupported arch: $ARCH" >&2; exit 1 ;; esac && \
+    curl -fsSL "https://download.docker.com/linux/static/stable/${DARCH}/docker-${DOCKER_CLI_VERSION}.tgz" -o /tmp/docker.tgz && \
+    tar xzf /tmp/docker.tgz -C /tmp docker/docker && \
+    mv /tmp/docker/docker /usr/local/bin/docker && \
+    chmod +x /usr/local/bin/docker && \
+    rm -rf /tmp/docker /tmp/docker.tgz
 
 # Config and secrets are baked into the image (rather than bind-mounted at
 # runtime) so the compose file works under Docker setups where the daemon's
