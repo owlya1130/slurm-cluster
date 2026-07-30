@@ -1,0 +1,25 @@
+# nslcd (nss-pam-ldapd) client config, shared unmodified across every role
+# and every (OS, Slurm version) combo -- see CLAUDE.md's LDAP section.
+# Rendered into /etc/nslcd.conf by entrypoint.sh's setup_ldap_client()
+# (__LDAP_ADMIN_PASSWORD__ substituted from the LDAP_ADMIN_PASSWORD env var).
+#
+# Admin bind, not anonymous: the `ldap` service's (osixia/openldap) default
+# ACL is `to * by self read by dn="cn=admin,..." write by * none` -- i.e.
+# anonymous has NO read access to ordinary entries (only to userPassword's
+# "auth" grant, which is for PAM's own bind-as-the-user step, not NSS
+# lookups). So nslcd's NSS lookups need the admin credential; this is
+# handed to every role container via LDAP_ADMIN_PASSWORD (docker-compose.yml
+# environment for compose-managed services, /etc/slurm-ldap-admin-password
+# hand-off for dynamic[1-2], same pattern as /etc/slurm-image -- see
+# entrypoint.sh and scripts/slurm-resume.sh).
+#
+# No uid/gid directive: the package that provides nslcd creates its
+# unprivileged account under a different group name per distro (Rocky's
+# nss-pam-ldapd: user nslcd, group ldap; Ubuntu's libnss-ldapd: user+group
+# both nslcd) -- rather than fork this file or entrypoint.sh per distro,
+# just let nslcd stay root, like every other daemon started by
+# entrypoint.sh in this image.
+uri ldap://ldap:389
+base dc=cluster,dc=local
+binddn cn=admin,dc=cluster,dc=local
+bindpw __LDAP_ADMIN_PASSWORD__

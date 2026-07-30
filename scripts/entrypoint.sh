@@ -31,9 +31,27 @@ setup_jwt_key() {
     install -o slurm -g slurm -m 0600 /secrets/jwt_hs256.key "$dir/jwt_hs256.key"
 }
 
+setup_ldap_client() {
+    # Every role is an LDAP client (see config/nslcd.conf.template -- baked
+    # in, points at the `ldap` service by its compose hostname). NSS lookups
+    # bind as admin (LDAP_ADMIN_PASSWORD): the ldap server's default ACL is
+    # `to * by self read by dn="cn=admin,..." write by * none`, so anonymous
+    # has no read access to ordinary entries. PAM auth (pam_ldap.so, see
+    # /etc/pam.d/sshd) separately binds as the authenticating user's own DN
+    # with their supplied password, not admin.
+    wait_for_tcp ldap 389
+    sed -e "s/__LDAP_ADMIN_PASSWORD__/${LDAP_ADMIN_PASSWORD}/" \
+        /secrets/nslcd.conf.template > /etc/nslcd.conf
+    chown root:root /etc/nslcd.conf
+    chmod 0600 /etc/nslcd.conf
+    mkdir -p /var/run/nslcd
+    /usr/sbin/nslcd
+}
+
 case "$ROLE" in
     slurmdbd)
         setup_munge
+        setup_ldap_client
         # slurmrestd talks to slurmdbd directly (e.g. TRES lookups behind
         # the partitions/nodes endpoints) using jwt -- see slurmrestd case.
         setup_jwt_key /var/spool/slurmdbd
@@ -49,6 +67,7 @@ case "$ROLE" in
 
     slurmctld)
         setup_munge
+        setup_ldap_client
         setup_jwt_key /var/spool/slurmctld
         wait_for_tcp slurmdbd 6819
         chown -R slurm:slurm /var/spool/slurmctld
@@ -59,7 +78,12 @@ case "$ROLE" in
         # the image -- join (or create) a group matching it at startup.
         if [ -S /var/run/docker.sock ]; then
             DOCKER_GID=$(stat -c %g /var/run/docker.sock)
-            DOCKER_GRP=$(getent group "$DOCKER_GID" | cut -d: -f1)
+            # getent exits non-zero when no group owns this GID (the normal
+            # case on a host whose docker.sock GID isn't already present in
+            # this container's /etc/group) -- under set -e/pipefail that
+            # would otherwise abort the script before the fallback below
+            # ever runs, so the failure must be swallowed here.
+            DOCKER_GRP=$(getent group "$DOCKER_GID" | cut -d: -f1) || true
             if [ -z "$DOCKER_GRP" ]; then
                 DOCKER_GRP=dockerhost
                 groupadd -g "$DOCKER_GID" "$DOCKER_GRP"
@@ -75,12 +99,26 @@ case "$ROLE" in
             # has to be handed off through a file instead of relying on env
             # inheritance.
             echo "$SLURM_IMAGE" > /etc/slurm-image
+
+            # Same hand-off problem for LDAP_ADMIN_PASSWORD: dynamic[1-2] are
+            # LDAP clients too (setup_ldap_client, run via their own
+            # entrypoint.sh slurmd case), but slurm-resume.sh's `docker
+            # create` has no other way to pass it into them than reading it
+            # back out of a file here.
+            # slurm-resume.sh runs as SlurmUser (slurm), not root, so this
+            # has to be readable by slurm specifically -- 0600 root:root
+            # (the obvious "secret file" choice) would silently deny it via
+            # `cat ... 2>/dev/null`, leaving nslcd.conf's bindpw empty.
+            echo "$LDAP_ADMIN_PASSWORD" > /etc/slurm-ldap-admin-password
+            chown slurm:slurm /etc/slurm-ldap-admin-password
+            chmod 0400 /etc/slurm-ldap-admin-password
         fi
         exec runuser -u slurm -- /usr/sbin/slurmctld -D -vvv
         ;;
 
     slurmd)
         setup_munge
+        setup_ldap_client
         wait_for_tcp controller 6817
         mkdir -p /var/spool/slurmd
         # slurmd must stay root: it launches job steps as the submitting user.
@@ -96,6 +134,7 @@ case "$ROLE" in
 
     login)
         setup_munge
+        setup_ldap_client
         wait_for_tcp controller 6817
         mkdir -p /var/run/sshd
         exec /usr/sbin/sshd -D
@@ -103,6 +142,7 @@ case "$ROLE" in
 
     slurmrestd)
         setup_munge
+        setup_ldap_client
         setup_jwt_key /var/spool/slurmctld
         wait_for_tcp controller 6817
         # Root, with the startup safety check disabled via SLURMRESTD_SECURITY

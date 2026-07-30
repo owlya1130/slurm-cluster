@@ -68,6 +68,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         openssh-server openssh-client \
         hostname iproute2 procps which vim-tiny passwd curl ca-certificates \
         mariadb-client \
+        libnss-ldapd libpam-ldapd ldap-utils \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /slurm-install /
@@ -87,6 +88,31 @@ RUN mkdir -p /etc/slurm /var/spool/slurmctld /var/spool/slurmd /var/spool/slurmd
         /var/log/slurm /run/munge /var/lib/munge /var/log/munge && \
     chown slurm:slurm /var/spool/slurmctld /var/spool/slurmdbd /var/log/slurm && \
     chown munge:munge /run/munge /var/lib/munge /var/log/munge
+
+# Every role is an LDAP client (see config/nslcd.conf.template, COPY'd below, and
+# scripts/entrypoint.sh's setup_ldap_client()). Only adjust the
+# passwd/group/shadow lines -- not a full nsswitch.conf replacement -- so
+# the distro's own `hosts` line etc. is untouched. PAM: libpam-ldapd ships
+# pam_ldap.so, but wiring it in via pam-auth-update (Ubuntu's standard
+# mechanism) means authoring a custom profile just for this one non-sssd
+# module -- instead prepend directly to /etc/pam.d/{sshd,su}, which works
+# because PAM evaluates lines per module-type (auth/account/session)
+# regardless of position relative to other types, so prepending is safe.
+# su is included alongside sshd so a user already authenticated one way
+# (SSH key, or su'd in as root) can su to another LDAP account, not just
+# log in fresh over SSH. Keep this identical to the rockylinux Dockerfile's
+# equivalent block. pam_mkhomedir provisions a home dir on first login into
+# the shared /home volume for LDAP users that have never logged in
+# anywhere in the cluster.
+RUN sed -i -E 's/^(passwd|group|shadow):.*/\1: files ldap/' /etc/nsswitch.conf && \
+    for f in sshd su; do \
+        printf '%s\n' \
+            'auth sufficient pam_ldap.so' \
+            'account [default=bad success=ok user_unknown=ignore] pam_ldap.so' \
+            'session optional pam_mkhomedir.so skel=/etc/skel umask=0077' \
+            | cat - "/etc/pam.d/$f" > "/etc/pam.d/$f.new" && \
+        mv "/etc/pam.d/$f.new" "/etc/pam.d/$f"; \
+    done
 
 COPY scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY scripts/slurm-resume.sh /usr/local/bin/slurm-resume.sh
@@ -117,6 +143,7 @@ RUN mkdir -p /secrets
 COPY config/slurm.conf /etc/slurm/slurm.conf
 COPY config/cgroup.conf /etc/slurm/cgroup.conf
 COPY config/slurmdbd.conf.template /secrets/slurmdbd.conf.template
+COPY config/nslcd.conf.template /secrets/nslcd.conf.template
 COPY secrets/munge.key /secrets/munge.key
 COPY secrets/jwt_hs256.key /secrets/jwt_hs256.key
 

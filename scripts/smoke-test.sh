@@ -63,6 +63,40 @@ if docker compose ps mysql | grep -q "healthy"; then
 else
     bad "mysql-health" "mysql not reporting healthy"
 fi
+if docker compose ps ldap | grep -q "healthy"; then
+    ok "ldap healthy"
+else
+    bad "ldap-health" "ldap not reporting healthy"
+fi
+
+# ---- LDAP client (NSS) ----
+# No seeded users/groups to check by name (see CLAUDE.md -- users/groups are
+# created manually, not auto-seeded), so this only checks the structural,
+# always-true parts: nslcd is running on every role container and an admin
+# bind against the base DN works at all. (Not anonymous: the ldap server's
+# default ACL is `to * by self read by dn="cn=admin,..." write by * none`,
+# so anonymous has no read access to ordinary entries -- see CLAUDE.md.)
+section "LDAP client (nslcd)"
+LDAP_ADMIN_PW="${LDAP_ADMIN_PASSWORD:-$(grep -E '^LDAP_ADMIN_PASSWORD=' .env 2>/dev/null | cut -d= -f2)}"
+LDAP_SEARCH_OK=$(docker compose exec -T controller ldapsearch -x -H ldap://ldap:389 -D "cn=admin,dc=cluster,dc=local" -w "$LDAP_ADMIN_PW" -b dc=cluster,dc=local -s base 2>/dev/null | grep -c '^dn:')
+if [ "$LDAP_SEARCH_OK" = "1" ]; then
+    ok "admin ldapsearch against base DN succeeds"
+else
+    bad "ldap-admin-search" "expected 1 base-DN result, got: $LDAP_SEARCH_OK"
+fi
+NSLCD_MISSING=()
+for role in controller persistent1 persistent2 login slurmrestd slurmdbd; do
+    if docker compose exec -T "$role" pgrep nslcd >/dev/null 2>&1; then
+        :
+    else
+        NSLCD_MISSING+=("$role")
+    fi
+done
+if [ "${#NSLCD_MISSING[@]}" -eq 0 ]; then
+    ok "nslcd running on every role container"
+else
+    bad "nslcd-running" "nslcd not running on: ${NSLCD_MISSING[*]}"
+fi
 
 # ---- CLI job round trip ----
 section "CLI job round trip (sbatch/squeue/sacct)"

@@ -18,6 +18,11 @@
 set -u
 LOG=/var/log/slurm/power-save.log
 SLURM_IMAGE=$(cat /etc/slurm-image 2>/dev/null)
+# See entrypoint.sh's slurmctld case: dynamic[1-2] are LDAP clients too
+# (setup_ldap_client), and this is the only way to hand that credential to a
+# `docker create`d container -- Slurm invokes this script with its own
+# constructed environment, not slurmctld's.
+LDAP_ADMIN_PASSWORD=$(cat /etc/slurm-ldap-admin-password 2>/dev/null)
 
 echo "$(date -Is) resume: $*" >>"$LOG"
 for node in $(scontrol show hostnames "$1"); do
@@ -28,6 +33,7 @@ for node in $(scontrol show hostnames "$1"); do
         --network-alias "$node" \
         -v "slurm-cluster_slurmd_${node}_var:/var/spool/slurmd" \
         -v "slurm-cluster_slurm_home:/home" \
+        -e "LDAP_ADMIN_PASSWORD=${LDAP_ADMIN_PASSWORD}" \
         "$SLURM_IMAGE" \
         slurmd >>"$LOG" 2>&1
     docker start "$node" >>"$LOG" 2>&1

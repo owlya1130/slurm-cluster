@@ -66,7 +66,29 @@ docker compose exec controller cat /var/log/slurm/power-save.log
 
 **This requires the `controller` container to hold `/var/run/docker.sock`** (see docker-compose.yml), which is root-equivalent control over the host's Docker daemon — acceptable for this local dev/test cluster, not a pattern to carry into anything resembling production. Because `dynamic1`/`dynamic2` and their volumes are always fully destroyed by `slurm-suspend.sh` once idle, there is normally nothing left for teardown to find; `scripts/test-all-combos.sh`'s `teardown` helper still runs `docker rm -f dynamic1 dynamic2` / `docker volume rm slurm-cluster_slurmd_dynamic1_var slurm-cluster_slurmd_dynamic2_var` defensively, in case a test run was interrupted mid-cycle.
 
-`smoke-test.sh` checks: cluster readiness (2 idle nodes), no exited containers, mysql healthy, a full `sbatch`/`sacct` round trip, a full REST round trip (ping/nodes/partitions/job submit-query-cancel/slurmdb jobs), and the elastic pool (dynamic1/dynamic2 don't exist yet, an overflow job mix that forces `ResumeProgram` to build them, a job pinned to `--partition=dynamic` alone, all jobs completing, and `SuspendProgram` destroying both again). It determines the REST API version by running `sinfo -V` and mapping the Slurm version to its REST version (`24.05.x` → `v0.0.40`, `23.02.x` → `v0.0.39`) — **not** by parsing `/openapi/v3`'s path listing, which is unreliable: on 24.05.4 that document only lists `v0.0.39` paths even though `v0.0.40` also works and is the version actually reported in responses' `meta.slurm.release`.
+### LDAP identity server & clients
+
+An `ldap` service (`osixia/openldap`) provides centralized identity for the cluster. Every role container built from `slurm-cluster:*` (`slurmdbd`, `controller`, `persistent1`/`persistent2`, `login`, `slurmrestd`, and dynamically-created `dynamic1`/`dynamic2`) is an LDAP client of it — `config/nslcd.conf` (baked into the image, identical across all 4 combos) points `nslcd` at `ldap://ldap:389`/`dc=cluster,dc=local`, and `scripts/entrypoint.sh`'s `setup_ldap_client()` (called by every role) waits for the LDAP port and starts `nslcd` before the role's own daemon.
+
+**Users and groups are not auto-seeded** — there is no seed file or init container. Manage them with the `scripts/ldap/` wrappers (`useradd`/`groupadd`-style CLI on top of `ldapadd`/`ldapmodify`/`ldapdelete`/`getent`) — see **`scripts/ldap/README.md`** for the full command reference; quick taste:
+
+```bash
+scripts/ldap/groupadd.sh researchers                              # auto-picks the next free gid (3000+)
+scripts/ldap/useradd.sh -g researchers -c "Alice Wang" alice      # auto-picks the next free uid; prompts for a password if -p omitted
+scripts/ldap/users.sh                                             # list/query -- see README for details
+```
+
+Once added, a user is resolvable cluster-wide (`getent passwd alice` on any node) and can SSH into `login` with their LDAP password. Under the hood these scripts add plain `posixGroup`/`inetOrgPerson`+`posixAccount`+`shadowAccount` LDIF entries against `cn=admin,dc=cluster,dc=local` (using `LDAP_ADMIN_PASSWORD` from `.env`, same plaintext-dev-credential convention as `MYSQL_ROOT_PASSWORD`) — for anything the wrappers don't cover, `docker compose exec ldap ldapadd/ldapmodify/ldapdelete -x -D cn=admin,dc=cluster,dc=local -w "$LDAP_ADMIN_PASSWORD" ...` against that same schema works directly (see the README for a full example LDIF).
+
+**Why `nslcd` binds as admin, not anonymously:** `osixia/openldap`'s default ACL is `to * by self read by dn="cn=admin,dc=cluster,dc=local" write by * none` — anonymous has *no* read access to ordinary entries (confirmed empirically: an anonymous `ldapsearch` against the base DN returns "No such object", not an empty result, since OpenLDAP hides existence on access-denied rather than exposing a permission error). So `nslcd`'s NSS lookups (`config/nslcd.conf.template`, rendered by `setup_ldap_client()`) bind as `cn=admin,dc=cluster,dc=local` using `LDAP_ADMIN_PASSWORD`. PAM authentication (`pam_ldap.so`, wired into `/etc/pam.d/sshd`) is separate and still binds as the authenticating user's own DN with their supplied password, not admin.
+
+This means `LDAP_ADMIN_PASSWORD` *does* have to reach every client container, including `dynamic1`/`dynamic2` — handled the same way as `SLURM_IMAGE`/`/etc/slurm-image`: `docker-compose.yml` passes it as an env var to every compose-managed role, and `entrypoint.sh`'s `slurmctld` case additionally writes it to `/etc/slurm-ldap-admin-password` (mode 0600) for `scripts/slurm-resume.sh` to read back out and pass to `docker create -e LDAP_ADMIN_PASSWORD=...` when building `dynamic1`/`dynamic2`, since Slurm invokes `ResumeProgram` with its own constructed environment, not slurmctld's.
+
+**PAM, not just NSS:** both Dockerfiles prepend `auth sufficient pam_ldap.so`, `account [default=bad success=ok user_unknown=ignore] pam_ldap.so`, and `session optional pam_mkhomedir.so` to **both** `/etc/pam.d/sshd` and `/etc/pam.d/su` (only `login` actually runs `sshd`, but the edit is baked into the shared image so it's harmless elsewhere) — this is what lets an LDAP-only user SSH into `login` with their LDAP password (or `su` to another LDAP account from an already-authenticated session) and get a home directory auto-created on the shared `slurm_home` volume on first login, not just have their uid/gid resolve. Other PAM-consuming services (`sudo`, `login`(1), etc.) are untouched — only `sshd`/`su` were identified as needed so far; extend the same `for f in sshd su; do ...; done` pattern in both Dockerfiles if another one comes up.
+
+`dc=cluster,dc=local` is a fixed constant of this repo's dev config — it appears in both `docker-compose.yml`'s `ldap` service and `config/nslcd.conf`, and the two must stay in sync if it's ever changed (same "keep it in sync across files" pattern as `slurm.conf`'s `NodeName` needing to match `docker-compose.yml` service names).
+
+`smoke-test.sh` checks: cluster readiness (2 idle nodes), no exited containers, mysql healthy, ldap healthy + anonymous `ldapsearch` against the base DN + `nslcd` running on every role container (structural checks only — there's no seeded user/group to assert on by name), a full `sbatch`/`sacct` round trip, a full REST round trip (ping/nodes/partitions/job submit-query-cancel/slurmdb jobs), and the elastic pool (dynamic1/dynamic2 don't exist yet, an overflow job mix that forces `ResumeProgram` to build them, a job pinned to `--partition=dynamic` alone, all jobs completing, and `SuspendProgram` destroying both again). It determines the REST API version by running `sinfo -V` and mapping the Slurm version to its REST version (`24.05.x` → `v0.0.40`, `23.02.x` → `v0.0.39`) — **not** by parsing `/openapi/v3`'s path listing, which is unreliable: on 24.05.4 that document only lists `v0.0.39` paths even though `v0.0.40` also works and is the version actually reported in responses' `meta.slurm.release`.
 
 ### CLI smoke tests
 
@@ -78,6 +100,15 @@ docker compose exec controller scontrol show node persistent1
 docker compose exec controller scancel <JOBID>
 docker compose exec controller sacct --format=JobID,JobName,State,ExitCode,Elapsed
 docker compose exec login bash -c 'srun hostname'
+
+# LDAP (see "LDAP identity server & clients" above, and scripts/ldap/README.md)
+scripts/ldap/groupadd.sh researchers
+scripts/ldap/useradd.sh -g researchers -c "Alice Wang" alice
+scripts/ldap/users.sh
+scripts/ldap/groups.sh
+docker compose exec controller getent passwd alice
+docker compose exec login id alice
+ssh -p 2222 alice@localhost   # password auth via pam_ldap; home dir auto-created via pam_mkhomedir
 ```
 
 ### REST API smoke tests
@@ -113,7 +144,7 @@ If `localhost:6820`/`localhost:2222` aren't reachable from your shell but `docke
 
 **Config/secrets are baked into the image at build time (`COPY`), not bind-mounted at runtime.** This is deliberate: some Docker setups (e.g. the devcontainer this was built in, where the Docker daemon runs on a different host/VM) don't allow bind-mounting the repo checkout path (`mounts denied`). Baking in avoids that entirely, at the cost that **any change to `config/*.conf` or the `secrets/*.key` files requires `docker compose build`, not just a restart.**
 
-**Startup dependency chain:** `mysql` → `slurmdbd` → `controller` → `persistent1`/`persistent2`/`login`/`slurmrestd`. `entrypoint.sh`'s `wait_for_tcp` polls the upstream port before exec'ing each daemon, so `depends_on` alone (which only checks container-start, not daemon-ready) is backstopped by an explicit wait.
+**Startup dependency chain:** `mysql` → `slurmdbd` → `controller` → `persistent1`/`persistent2`/`login`/`slurmrestd`. `entrypoint.sh`'s `wait_for_tcp` polls the upstream port before exec'ing each daemon, so `depends_on` alone (which only checks container-start, not daemon-ready) is backstopped by an explicit wait. `ldap` sits outside this chain (independent of `mysql`/`slurmdbd`) but every one of those role containers also `depends_on: ldap: condition: service_healthy` and waits for it in `entrypoint.sh`'s `setup_ldap_client()`, since every role is an LDAP client (see "LDAP identity server & clients" above).
 
 **Dual auth (munge + JWT), and why slurmrestd is special.** `AuthType=auth/munge` is the cluster-wide default; `AuthAltTypes=auth/jwt` lets JWT also be accepted. Slurm's auth framework always uses whichever plugin loaded *first* (`AuthType`) to authorize "act as another user" calls — munge refuses that outright. `SLURM_JWT=daemon` (value irrelevant, only presence matters) is set only on `slurmrestd` in `docker-compose.yml`; Slurm detects it at startup and swaps that process's *own* effective `AuthType` to `auth/jwt` (see upstream `src/interfaces/auth.c`'s `auth_g_init()`), which does allow impersonation. No other daemon gets this env var. Because slurmrestd's effective identity is then JWT, `slurmdbd.conf.template` also needs `AuthAltTypes=auth/jwt` so `slurmdbd` can understand slurmrestd's TRES lookups (used behind `/nodes`, `/partitions`).
 
@@ -129,4 +160,4 @@ If `localhost:6820`/`localhost:2222` aren't reachable from your shell but `docke
 
 ## Secrets
 
-`secrets/munge.key` and `secrets/jwt_hs256.key` are generated locally by `generate-secrets.sh` and gitignored. `.env` holds default dev-only MySQL credentials. None of this is meant for production use.
+`secrets/munge.key` and `secrets/jwt_hs256.key` are generated locally by `generate-secrets.sh` and gitignored. `.env` holds default dev-only MySQL and LDAP admin credentials (`MYSQL_ROOT_PASSWORD`, `LDAP_ADMIN_PASSWORD`). None of this is meant for production use.

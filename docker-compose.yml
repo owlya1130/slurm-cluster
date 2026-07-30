@@ -23,6 +23,38 @@ services:
       timeout: 5s
       retries: 20
 
+  # LDAP identity server -- every role container below is an LDAP client of
+  # this (see config/nslcd.conf and scripts/entrypoint.sh's
+  # setup_ldap_client()). Users/groups are NOT auto-seeded: create them
+  # manually (ldapadd/ldapmodify against cn=admin,dc=cluster,dc=local using
+  # LDAP_ADMIN_PASSWORD) -- see CLAUDE.md's LDAP section for an example LDIF.
+  # `dc=cluster,dc=local` is a fixed constant of this repo's dev config, also
+  # hardcoded in config/nslcd.conf -- keep the two in sync if it ever changes,
+  # same convention as slurm.conf's NodeName needing to match service names.
+  ldap:
+    image: osixia/openldap:1.5.0
+    hostname: ldap
+    environment:
+      LDAP_ORGANISATION: "Slurm Cluster"
+      LDAP_DOMAIN: "cluster.local"
+      LDAP_BASE_DN: "dc=cluster,dc=local"
+      LDAP_ADMIN_PASSWORD: ${LDAP_ADMIN_PASSWORD}
+      LDAP_TLS: "false"
+    volumes:
+      - ldap_data:/var/lib/ldap
+      - ldap_config:/etc/ldap/slapd.d
+    networks: [slurm-net]
+    healthcheck:
+      # Root DSE (empty base, base scope) is always world-readable regardless
+      # of ACLs -- unlike dc=cluster,dc=local itself, which anonymous cannot
+      # read under this server's default ACL (see "LDAP identity server &
+      # clients" below), so a plain anonymous search against it would never
+      # go healthy.
+      test: ["CMD", "ldapsearch", "-x", "-H", "ldap://localhost", "-s", "base", "-b", "", "namingContexts"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
   slurmdbd:
     build:
       context: .
@@ -36,10 +68,13 @@ services:
       MYSQL_USER: ${MYSQL_USER}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD}
       MYSQL_DATABASE: ${MYSQL_DATABASE}
+      LDAP_ADMIN_PASSWORD: ${LDAP_ADMIN_PASSWORD}
     volumes:
       - slurmdbd_var:/var/spool/slurmdbd
     depends_on:
       mysql:
+        condition: service_healthy
+      ldap:
         condition: service_healthy
     networks: [slurm-net]
 
@@ -54,6 +89,7 @@ services:
       # comments for why every resume `docker create`s a brand new
       # dynamic[1-2] container from this image rather than reusing one.
       SLURM_IMAGE: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
+      LDAP_ADMIN_PASSWORD: ${LDAP_ADMIN_PASSWORD}
     volumes:
       - slurmctld_var:/var/spool/slurmctld
       - slurm_home:/home
@@ -63,27 +99,43 @@ services:
       # controller container root-equivalent control over the host's Docker
       # daemon.
       - /var/run/docker.sock:/var/run/docker.sock
-    depends_on: [slurmdbd]
+    depends_on:
+      slurmdbd:
+        condition: service_started
+      ldap:
+        condition: service_healthy
     networks: [slurm-net]
 
   persistent1:
     image: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
     hostname: persistent1
     command: ["slurmd"]
+    environment:
+      LDAP_ADMIN_PASSWORD: ${LDAP_ADMIN_PASSWORD}
     volumes:
       - slurmd_persistent1_var:/var/spool/slurmd
       - slurm_home:/home
-    depends_on: [controller]
+    depends_on:
+      controller:
+        condition: service_started
+      ldap:
+        condition: service_healthy
     networks: [slurm-net]
 
   persistent2:
     image: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
     hostname: persistent2
     command: ["slurmd"]
+    environment:
+      LDAP_ADMIN_PASSWORD: ${LDAP_ADMIN_PASSWORD}
     volumes:
       - slurmd_persistent2_var:/var/spool/slurmd
       - slurm_home:/home
-    depends_on: [controller]
+    depends_on:
+      controller:
+        condition: service_started
+      ldap:
+        condition: service_healthy
     networks: [slurm-net]
 
   # dynamic1/dynamic2 (the elastic/cloud-bursting pool, State=CLOUD in
@@ -99,11 +151,17 @@ services:
     image: slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}
     hostname: login
     command: ["login"]
+    environment:
+      LDAP_ADMIN_PASSWORD: ${LDAP_ADMIN_PASSWORD}
     ports:
       - "2222:22"
     volumes:
       - slurm_home:/home
-    depends_on: [controller]
+    depends_on:
+      controller:
+        condition: service_started
+      ldap:
+        condition: service_healthy
     networks: [slurm-net]
 
   slurmrestd:
@@ -119,13 +177,20 @@ services:
       # Any value works: its mere presence at startup is what matters, see
       # entrypoint.sh's slurmrestd case.
       SLURM_JWT: daemon
+      LDAP_ADMIN_PASSWORD: ${LDAP_ADMIN_PASSWORD}
     ports:
       - "6820:6820"
-    depends_on: [controller]
+    depends_on:
+      controller:
+        condition: service_started
+      ldap:
+        condition: service_healthy
     networks: [slurm-net]
 
 volumes:
   mysql_data:
+  ldap_data:
+  ldap_config:
   slurmdbd_var:
   slurmctld_var:
   slurmd_persistent1_var:
