@@ -74,6 +74,54 @@ Transfer the image however your org normally does this (`docker save`
 piped to the target host, or push/pull through an internal registry) — not
 prescribed here.
 
+### Cross-architecture builds
+
+Building on one architecture and running on another is a real trap here:
+this image tag alone (`slurm-cluster:${SLURM_VERSION}-${BASE_OS_FAMILY}`)
+says nothing about architecture, and neither `rockylinux:9`/`ubuntu:24.04`
+(the base images) nor the Slurm-from-source build fail loudly on a
+mismatch at push time — it only shows up when the container fails to
+start on the target machine (`exec format error`), or worse, silently.
+This bites in particular if you build in an environment whose host
+architecture differs from where you'll actually run the image (e.g. an
+Apple Silicon devcontainer vs. an x86_64 production host).
+
+Both Dockerfiles already handle either architecture correctly (the static
+`docker` CLI download detects `uname -m` at build time — see the
+`DOCKER_CLI_VERSION` `RUN` block in each Dockerfile), so cross-building is
+just a matter of asking for the right platform:
+
+```bash
+docker buildx build --platform linux/amd64 \
+    -f docker/Dockerfile.<rockylinux|ubuntu> \
+    --build-arg SLURM_VERSION=23.02.6 \
+    -t <image>:23.02.6-<family> --load .
+```
+(Building for a different architecture than the host runs under QEMU
+emulation — compiling Slurm from source this way can take substantially
+longer than a native build, easily 30+ minutes.)
+
+If pushing to a registry that supports multi-arch manifests (Docker Hub,
+GHCR, etc.), build and push both platforms under **one** tag instead of
+picking just one:
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 \
+    -f docker/Dockerfile.<rockylinux|ubuntu> \
+    --build-arg SLURM_VERSION=23.02.6 \
+    -t <your-dockerhub-user>/slurm-cluster:23.02.6-<family> \
+    --push .
+```
+`docker pull` on any machine then transparently resolves to the matching
+architecture — no manual tracking needed. If you'd rather keep the
+architecture visible in the tag name itself (e.g. for a plain `docker
+save`/`scp` transfer, or distinct tags on the same registry), tag it
+explicitly using the image's own recorded architecture rather than
+guessing from the build host:
+```bash
+IMAGE=slurm-cluster:23.02.6-ubuntu
+docker tag "$IMAGE" "${IMAGE}-$(docker image inspect "$IMAGE" --format '{{.Architecture}}')"
+```
+
 ## Files to prepare on the production side
 
 1. The real `munge.key`.
